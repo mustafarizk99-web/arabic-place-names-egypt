@@ -1,1 +1,147 @@
+"""Run everything:  python -m src.pipeline   (--offline: no network; --refresh: new snapshots)."""
+import argparse
 
+import pandas as pd
+
+from . import api_nominatim, clean, figures, ingest, integrate, publish, scrape_wiki, transform, validate
+from .common import ChangeLog, Manifest, load_config, log, path_of, setup_logging, write_csv
+from .http import Client
+from .text_ar import Governorates
+
+
+def missing_share(before, after, columns):
+    """columns: {final name: raw name}. Empty text and population 0 count as missing."""
+    rows = []
+    for new, old in columns.items():
+        raw = before[old]
+        empty = raw.isna() | (raw.astype(str).str.strip() == "")
+        if new == "population":
+            empty |= raw.astype(str) == "0"
+        rows.append({"column": new, "before_%": 100 * empty.mean(), "after_%": 100 * after[new].isna().mean()})
+    return pd.DataFrame(rows)
+
+
+def run(offline=False, refresh=False):
+    cfg = load_config()
+    setup_logging(cfg)
+    log.info("Pipeline start (offline=%s refresh=%s)", offline, refresh)
+    manifest, changes = Manifest(cfg), ChangeLog()
+    manifest.verify()
+    client = None
+    if not offline:
+        client = Client(cfg)
+        client.refresh = refresh
+    govs = Governorates(pd.read_csv(path_of(cfg, "governorates")))
+    reviews = pd.read_csv(path_of(cfg, "manual_reviews"), dtype=str)
+
+    # 1-2. Discovery and ingestion
+    files = ingest.download_geonames(cfg, manifest, client)
+    raw_geo, admin1 = ingest.read_geonames(files)
+    raw_wiki = scrape_wiki.read_wiki(scrape_wiki.download_page(cfg, manifest, client))
+
+    # 3. Cleaning
+    geo, geo_rejected = clean.clean_geonames(raw_geo, admin1, govs, cfg, changes)
+    wiki, wiki_rejected = clean.clean_wiki(raw_wiki, govs, changes)
+    candidates = api_nominatim.geocode(cfg, manifest, client, wiki)
+    interim = path_of(cfg, "interim")
+    write_csv(geo.drop(columns="name_list"), interim / "geonames_clean.csv")
+    write_csv(wiki, interim / "wikipedia_clean.csv")
+    write_csv(candidates, interim / "nominatim_candidates.csv")
+
+    # 4. Integration
+    matches, review, chosen = clean.match_places(wiki, geo, candidates, govs, cfg, reviews)
+    places, merged_rejected, merges = integrate.integrate(geo, wiki, candidates, matches, chosen, govs, cfg, changes)
+
+    # Reconciliation: every raw row ends in the final data or in a rejected file
+    rejected_geo = pd.concat(geo_rejected, ignore_index=True) if geo_rejected else pd.DataFrame(columns=["reject_reason"])
+    rejected_wiki = pd.concat(wiki_rejected, ignore_index=True) if wiki_rejected else pd.DataFrame(columns=["reject_reason"])
+    rejected_places = (pd.concat(merged_rejected, ignore_index=True).drop(columns="name_list")
+                       if merged_rejected else pd.DataFrame(columns=["geonameid", "wiki_id", "reject_reason"]))
+    counts = []
+    for source, raw, early, key in [("GeoNames", raw_geo, rejected_geo, "geonameid"),
+                                    ("Wikipedia", raw_wiki, rejected_wiki, "wiki_id")]:
+        final = int(places[key].notna().sum())
+        rejected = len(early) + int(rejected_places[key].notna().sum())
+        counts.append({"source": source, "raw": len(raw), "rejected": rejected, "final": final,
+                       "difference": len(raw) - rejected - final})
+    counts = pd.DataFrame(counts)
+
+    # Personal twist: a reporting filter; excluded rows are kept with a reason
+    twist = cfg["twist"]["governorate"]
+    all_matches = matches
+    twist_rejected = places.iloc[0:0].assign(reject_reason=None)
+    if twist:
+        name = govs.resolve(twist)
+        if not name:
+            raise SystemExit(f"Unknown governorate in config: {twist}")
+        twist_rejected = places[places["governorate"] != name].assign(reject_reason=f"outside_twist:{name}")
+        places = places[places["governorate"] == name].copy()
+        matches = matches[matches["geonameid"].isin(places["geonameid"])]
+        for i, key in enumerate(["geonameid", "wiki_id"]):
+            removed = int(twist_rejected[key].notna().sum())
+            counts.loc[i, ["rejected", "final"]] += [removed, -removed]
+        changes.add("twist", "governorate", f"keep only {name}", len(twist_rejected))
+    if places.empty:
+        raise SystemExit("The final dataset is empty: check the config and the log")
+
+    # 5. Transformation
+    names = transform.alternate_names(places)
+    parts = transform.name_parts(places)
+    per_gov = transform.places_per_governorate(places)
+
+    places["governorate_ar"] = places["governorate"].map(govs.arabic)
+    places["applied_steps"] = places["sources"].map(
+        lambda s: "standardize;text;missing;dates;dedup" + (";wiki_clean;match" if "+" in s else "")
+        if "geonames" in s else "wiki_clean;geocode")
+    gazetteer = places.drop(columns="name_list").sort_values("place_id")
+
+    # 6. Validation and publishing
+    checks = validate.run_checks(gazetteer, names, matches, counts, govs, cfg)
+    final = path_of(cfg, "final")
+    tables = {"gazetteer.csv": gazetteer, "place_alternate_names.csv": names,
+              "name_parts_by_governorate.csv": parts}
+    for filename, frame in tables.items():
+        write_csv(frame, final / filename)
+    gazetteer.to_excel(final / "gazetteer.xlsx", index=False)
+    publish.data_dictionary(tables, final)
+
+    rejected_dir = path_of(cfg, "rejected")
+    write_csv(rejected_geo, rejected_dir / "geonames_rejected.csv")
+    write_csv(rejected_wiki, rejected_dir / "wikipedia_rejected.csv")
+    write_csv(pd.concat([rejected_places, twist_rejected.drop(columns="name_list")], ignore_index=True),
+              rejected_dir / "integrated_rejected.csv")
+    write_csv(review, path_of(cfg, "reports") / "place_match_review.csv")
+    changes.save(path_of(cfg, "reports") / "cleaning_changelog.csv")
+
+    missing = missing_share(
+        pd.concat([raw_geo[raw_geo["feature_class"] == "P"][["name", "alternatenames", "admin1_code", "population"]]]),
+        gazetteer, {"name_en": "name", "name_ar": "alternatenames", "governorate": "admin1_code",
+                    "population": "population"})
+    sides = pd.Series({"Matched": int((gazetteer["sources"] == "geonames+wikipedia").sum()),
+                       "GeoNames only": int((gazetteer["sources"] == "geonames").sum()),
+                       "Wikipedia only": int((gazetteer["sources"] == "wikipedia").sum())})
+    raw_population = pd.to_numeric(raw_geo.loc[raw_geo["feature_class"] == "P", "population"], errors="coerce")
+    notes = figures.make_figures(path_of(cfg, "figures"), parts, per_gov, matches, missing,
+                                 (raw_population, gazetteer["population"]), sides, cfg)
+
+    reasons = pd.concat([rejected_geo["reject_reason"], rejected_wiki["reject_reason"],
+                         rejected_places["reject_reason"], twist_rejected["reject_reason"]])
+    reasons = reasons.str.replace(r"duplicate_of:.*", "duplicate", regex=True)
+    publish.quality_report(cfg, raw_geo, raw_wiki, geo, missing,
+                           reasons.value_counts().rename_axis("reason").reset_index(name="rows"))
+    publish.reports(cfg, merges, checks, notes, counts, sides, review)
+    log.info("Final gazetteer: %d rows, %d columns (%d matches in total)",
+             len(gazetteer), gazetteer.shape[1], len(all_matches))
+    failed = checks[~checks["passed"]]
+    if len(failed):
+        log.error("Validation failed: %s", ", ".join(failed["name"]))
+        raise SystemExit(1)
+    log.info("All %d validation checks passed", len(checks))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--offline", action="store_true", help="use saved raw data only")
+    parser.add_argument("--refresh", action="store_true", help="download new dated snapshots")
+    args = parser.parse_args()
+    run(args.offline, args.refresh)
